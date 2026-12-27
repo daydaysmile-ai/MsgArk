@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Go Vet & Viva Vet
+        run: |
+          go vet ./...
+          go run github.com/vivaui/viva/cmd/viva@v0.7.1 vet ./...
+
+      - name: Run Tests
+        run: go test -v ./... -count=1
+
+      - name: Embed Windows Icon Resource
+        run: |
+          if (!(Test-Path "cmd\msgark\resource_windows_amd64.syso")) {
+            go run github.com/akavel/rsrc@latest -ico assets/icon.ico -arch amd64 -o cmd/msgark/resource_windows_amd64.syso
+          }
+
+      - name: Build Release Binary
+        run: |
+          $version = "${{ github.ref_name }}"
+          $repo = "${{ github.repository }}"
+          go build -ldflags="-H windowsgui -s -w -X main.Version=$version -X main.GitHubRepo=$repo" -o MsgArk.exe ./cmd/msgark
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "MsgArk.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  MsgArk.exe" | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            MsgArk.exe
+            SHA256SUMS.txt
+          generate_release_notes: true

@@ -1,0 +1,14 @@
+# Binaries & temp artifacts
+MsgArk.exe
+*.old
+*.new
+*-head.exe
+*.bak
+*.tmp
+*.part
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
