@@ -1,5 +1,6 @@
 # Binaries & temp artifacts
 MsgArk.exe
+*.exe~
 *.old
 *.new
 *-head.exe
