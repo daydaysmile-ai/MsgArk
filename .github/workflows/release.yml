@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -53,3 +55,80 @@ jobs:
             MsgArk.exe
             SHA256SUMS.txt
           generate_release_notes: true
+
+      - name: Publish Gitee Release
+        shell: pwsh
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $token = $env:GITEE_TOKEN
+          if ([string]::IsNullOrWhiteSpace($token)) {
+            Write-Host "GITEE_TOKEN is not configured; skipping Gitee release publish."
+            exit 0
+          }
+
+          $owner = "tanxinjun0207"
+          $repo = "MsgArk"
+          $tag = "${{ github.ref_name }}"
+          $apiBase = "https://gitee.com/api/v5/repos/$owner/$repo"
+
+          # Ensure the release tag exists on Gitee before creating the release.
+          $giteePushUrl = "https://$($owner):$($token)@gitee.com/$owner/$repo.git"
+          git push $giteePushUrl "refs/tags/${tag}:refs/tags/${tag}" --force
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to push tag $tag to Gitee."
+          }
+
+          # Replace an existing Gitee release with the same tag for idempotency.
+          $existing = $null
+          try {
+            $existing = Invoke-RestMethod -Method Get -Uri "$apiBase/releases/tags/${tag}?access_token=$token"
+          } catch {
+            $existing = $null
+          }
+          if ($existing -and $existing.id) {
+            Write-Host "Deleting existing Gitee release id=$($existing.id) for tag $tag..."
+            Invoke-RestMethod -Method Delete -Uri "$apiBase/releases/$($existing.id)?access_token=$token" | Out-Null
+          }
+
+          $shaText = (Get-Content -Path "SHA256SUMS.txt" -Raw).Trim()
+          $fence = '```'
+          $bodyLines = @(
+            "MsgArk $tag 发布版（由 GitHub Actions 自动同步）。",
+            "",
+            "SHA-256 校验：",
+            "${fence}text",
+            $shaText,
+            $fence,
+            "",
+            "完整更新日志请见 GitHub Releases：https://github.com/${{ github.repository }}/releases/tag/$tag"
+          )
+          $bodyObj = @{
+            access_token     = $token
+            tag_name         = $tag
+            name             = "MsgArk $tag"
+            body             = ($bodyLines -join "`n")
+            target_commitish = "main"
+            prerelease       = $false
+          }
+          $jsonBytes = [System.Text.Encoding]::UTF8.GetBytes(($bodyObj | ConvertTo-Json -Depth 4))
+          $created = Invoke-RestMethod -Method Post -Uri "$apiBase/releases" -ContentType "application/json; charset=utf-8" -Body $jsonBytes
+          $releaseId = $created.id
+          if (-not $releaseId) {
+            throw "Gitee release creation did not return a release id."
+          }
+          Write-Host "Created Gitee release id=$releaseId for tag $tag."
+
+          foreach ($file in @("MsgArk.exe", "SHA256SUMS.txt")) {
+            Write-Host "Uploading $file to Gitee release $releaseId..."
+            curl.exe --fail-with-body -sS -X POST `
+              "$apiBase/releases/$releaseId/attach_files" `
+              -F "access_token=$token" `
+              -F "file=@$file"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to upload $file to Gitee release $releaseId."
+            }
+            Write-Host ""
+          }
+          Write-Host "Gitee release $tag published successfully."

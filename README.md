@@ -149,7 +149,7 @@
 
 ### 方式一：直接下载发布版（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/daydaysmile-ai/MsgArk/releases/latest) 下载 `MsgArk.exe` 与 `SHA256SUMS.txt`。
+1. 前往 [GitHub Releases](https://github.com/daydaysmile-ai/MsgArk/releases/latest)（或国内备用镜像 [Gitee Releases](https://gitee.com/tanxinjun0207/MsgArk/releases)）下载 `MsgArk.exe` 与 `SHA256SUMS.txt`。
 2. （可选）在 PowerShell 中校验文件完整性：
    ```powershell
    Get-FileHash -Path .\MsgArk.exe -Algorithm SHA256
@@ -212,9 +212,12 @@ go test -v ./... -count=1
 go build -ldflags="-H windowsgui -s -w -X main.Version=v1.0.0 -X main.GitHubRepo=daydaysmile-ai/MsgArk" -o MsgArk.exe ./cmd/msgark
 ```
 
-## GitHub 自动发版
+## GitHub 自动发版与 Gitee 自动同步
 
-仓库内置 [.github/workflows/release.yml](.github/workflows/release.yml) 与 [.github/workflows/ci.yml](.github/workflows/ci.yml)，直接使用 GitHub Actions 自带的 `${{ secrets.GITHUB_TOKEN }}`，无需额外配置 Token：
+仓库内置 [.github/workflows/release.yml](.github/workflows/release.yml)、[.github/workflows/ci.yml](.github/workflows/ci.yml) 与 [.github/workflows/sync-gitee.yml](.github/workflows/sync-gitee.yml)：
+
+- 推送 `main` 或 `v*` 标签后，自动运行检查、测试并将代码与标签同步至 [Gitee 镜像仓库](https://gitee.com/tanxinjun0207/MsgArk)（需在 GitHub Secrets 中配置 `GITEE_TOKEN`，未配置时自动跳过）。
+- 推送 `v*` 标签后，自动编译发布版 `MsgArk.exe`、生成 `SHA256SUMS.txt`，发布到 GitHub Releases 并自动同步创建 Gitee Release 上传附件。
 
 ```powershell
 git push origin main
