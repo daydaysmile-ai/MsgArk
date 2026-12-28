@@ -149,7 +149,10 @@
 
 ### 方式一：直接下载发布版（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/daydaysmile-ai/MsgArk/releases/latest)（或国内备用镜像 [Gitee Releases](https://gitee.com/tanxinjun0207/MsgArk/releases)）下载 `MsgArk.exe` 与 `SHA256SUMS.txt`。
+1. 任选以下渠道下载 `MsgArk.exe`（推荐同时下载 `SHA256SUMS.txt` 校验完整性）：
+   - **GitHub Releases（推荐）**：[GitHub Releases](https://github.com/daydaysmile-ai/MsgArk/releases/latest)
+   - **Gitee 国内镜像**：[Gitee Releases](https://gitee.com/daydaysmile-ai/MsgArk/releases)
+   - **百度网盘分流下载**：[百度网盘](https://pan.baidu.com/s/1c9yhO6Ae-4AVfgo3tOgyBg?pwd=rafy)（提取码：`rafy`）
 2. （可选）在 PowerShell 中校验文件完整性：
    ```powershell
    Get-FileHash -Path .\MsgArk.exe -Algorithm SHA256
@@ -216,7 +219,7 @@ go build -ldflags="-H windowsgui -s -w -X main.Version=v1.0.0 -X main.GitHubRepo
 
 仓库内置 [.github/workflows/release.yml](.github/workflows/release.yml)、[.github/workflows/ci.yml](.github/workflows/ci.yml) 与 [.github/workflows/sync-gitee.yml](.github/workflows/sync-gitee.yml)：
 
-- 推送 `main` 或 `v*` 标签后，自动运行检查、测试并将代码与标签同步至 [Gitee 镜像仓库](https://gitee.com/tanxinjun0207/MsgArk)（需在 GitHub Secrets 中配置 `GITEE_TOKEN`，未配置时自动跳过）。
+- 推送 `main` 或 `v*` 标签后，自动运行检查、测试并将代码与标签同步至 [Gitee 镜像仓库](https://gitee.com/daydaysmile-ai/MsgArk)（需在 GitHub Secrets 中配置 `GITEE_TOKEN`，未配置时自动跳过）。
 - 推送 `v*` 标签后，自动编译发布版 `MsgArk.exe`、生成 `SHA256SUMS.txt`，发布到 GitHub Releases 并自动同步创建 Gitee Release 上传附件。
 
 ```powershell
