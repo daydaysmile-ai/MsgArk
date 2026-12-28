@@ -20,15 +20,25 @@ jobs:
       - name: Push code and tags to Gitee
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
         run: |
-          if [ -z "$GITEE_TOKEN" ]; then
+          TOKEN="$(printf '%s' "$GITEE_TOKEN" | tr -d '\r\n ')"
+          if [ -z "$TOKEN" ]; then
             echo "GITEE_TOKEN is not configured; skipping Gitee sync."
             exit 0
           fi
 
-          git fetch origin main --tags --force
-          GITEE_URL="https://gitee.com/tanxinjun0207/MsgArk.git"
-          CRED_HELPER='!f() { echo "username=tanxinjun0207"; echo "password=$GITEE_TOKEN"; }; f'
+          # Verify token against Gitee API (never print token)
+          HTTP_CODE="$(curl -sS -o /dev/null -w "%{http_code}" "https://gitee.com/api/v5/user?access_token=${TOKEN}")"
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::Gitee API token check failed with HTTP $HTTP_CODE. Please check that GITEE_TOKEN is a valid Gitee Private Token with 'projects' scope."
+            exit 1
+          fi
 
-          git -c "credential.helper=$CRED_HELPER" push "$GITEE_URL" "refs/remotes/origin/main:refs/heads/main" --force
-          git -c "credential.helper=$CRED_HELPER" push "$GITEE_URL" --tags --force
+          GITEE_PUSH_URL="https://tanxinjun0207:${TOKEN}@gitee.com/tanxinjun0207/MsgArk.git"
+          if git show-ref --verify --quiet refs/remotes/origin/main; then
+            git push "$GITEE_PUSH_URL" "refs/remotes/origin/main:refs/heads/main" --force
+          else
+            git push "$GITEE_PUSH_URL" "HEAD:refs/heads/main" --force
+          fi
+          git push "$GITEE_PUSH_URL" --tags --force

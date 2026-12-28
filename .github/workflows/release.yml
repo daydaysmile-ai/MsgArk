@@ -62,11 +62,11 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
-          $token = $env:GITEE_TOKEN
-          if ([string]::IsNullOrWhiteSpace($token)) {
+          if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) {
             Write-Host "GITEE_TOKEN is not configured; skipping Gitee release publish."
             exit 0
           }
+          $token = $env:GITEE_TOKEN.Trim()
 
           $owner = "tanxinjun0207"
           $repo = "MsgArk"
