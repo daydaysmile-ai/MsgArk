@@ -466,3 +466,79 @@ func TestPruneReportExportCSVAndShellThumb(t *testing.T) {
 	_ = os.WriteFile(pngPath, pngBuf.Bytes(), 0o644)
 	_, _, _ = DecodeShellThumbnail(pngPath, 64)
 }
+
+func TestCleanerWithProgressAndCancel(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	// 1. MoveFilesToDirWithProgress on 3 files
+	var movePaths []string
+	for _, name := range []string{"a.bin", "b.bin", "c.bin"} {
+		p := filepath.Join(src, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte("MOVE-"), 64), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		movePaths = append(movePaths, p)
+	}
+	var moveEvents []CleanProgress
+	mres, err := MoveFilesToDirWithProgress(context.Background(), movePaths, dst, func(p CleanProgress) {
+		moveEvents = append(moveEvents, p)
+	})
+	if err != nil || mres.Processed != 3 {
+		t.Fatalf("MoveFilesToDirWithProgress failed: %+v err=%v", mres, err)
+	}
+	if len(moveEvents) == 0 || moveEvents[len(moveEvents)-1].Total != 3 || moveEvents[len(moveEvents)-1].Done != 3 {
+		t.Fatalf("unexpected move progress events: %+v", moveEvents)
+	}
+
+	// 2. HardlinkDeduplicateTargetsWithProgress
+	hlDir := t.TempDir()
+	keep := filepath.Join(hlDir, "keep.bin")
+	dup1 := filepath.Join(hlDir, "dup1.bin")
+	dup2 := filepath.Join(hlDir, "dup2.bin")
+	payload := bytes.Repeat([]byte("HLPROG-"), 128)
+	for _, p := range []string{keep, dup1, dup2} {
+		if err := os.WriteFile(p, payload, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hlEvents []CleanProgress
+	hres, err := HardlinkDeduplicateTargetsWithProgress(
+		context.Background(),
+		[]HardlinkGroup{{KeepPath: keep, LinkPaths: []string{dup1, dup2}}},
+		func(p CleanProgress) { hlEvents = append(hlEvents, p) },
+	)
+	if err != nil || hres.Processed != 2 {
+		t.Fatalf("HardlinkDeduplicateTargetsWithProgress failed: %+v err=%v", hres, err)
+	}
+	if len(hlEvents) == 0 || hlEvents[len(hlEvents)-1].Total != 2 || hlEvents[len(hlEvents)-1].Done != 2 {
+		t.Fatalf("unexpected hardlink progress events: %+v", hlEvents)
+	}
+
+	// 3. DeletePermanentlyWithProgress: normal progress & pre-canceled context
+	delDir := t.TempDir()
+	d1 := filepath.Join(delDir, "d1.bin")
+	d2 := filepath.Join(delDir, "d2.bin")
+	_ = os.WriteFile(d1, []byte("del1"), 0o644)
+	_ = os.WriteFile(d2, []byte("del2"), 0o644)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := DeletePermanentlyWithProgress(canceledCtx, []string{d1, d2}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for pre-canceled delete, got %v", err)
+	}
+	if _, err := os.Stat(d1); err != nil {
+		t.Fatalf("expected d1 preserved after canceled context: %v", err)
+	}
+
+	var delEvents []CleanProgress
+	dres, err := DeletePermanentlyWithProgress(context.Background(), []string{d1, d2}, func(p CleanProgress) {
+		delEvents = append(delEvents, p)
+	})
+	if err != nil || dres.Processed != 2 {
+		t.Fatalf("DeletePermanentlyWithProgress failed: %+v err=%v", dres, err)
+	}
+	if len(delEvents) == 0 || delEvents[len(delEvents)-1].Total != 2 || delEvents[len(delEvents)-1].Done != 2 {
+		t.Fatalf("unexpected delete progress events: %+v", delEvents)
+	}
+}

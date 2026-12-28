@@ -71,6 +71,7 @@ func (m *Model) startPatch() {
 	bagSnap := m.bag.Clone()
 
 	m.patching = true
+	m.patchingPhase = fmt.Sprintf("正在为 %s 安装补丁...", appKey)
 	m.addLog(fmt.Sprintf("开始为 %s 安装补丁（%s）...", appKey, joinOrDash(selected)), ToneNeutral)
 	go func() {
 		msg, err := patcher.ApplyPatch(appKey, installPath, selected, bagSnap)
@@ -96,6 +97,7 @@ func (m *Model) startRestoreApp() {
 	installPath := m.pathInput
 	bagSnap := m.bag.Clone()
 	m.patching = true
+	m.patchingPhase = fmt.Sprintf("正在还原 %s 备份文件...", appKey)
 	m.addLog(fmt.Sprintf("正在还原 %s 备份文件...", appKey), ToneNeutral)
 	go func() {
 		err := patcher.RestoreBackup(appKey, installPath, bagSnap)
@@ -293,6 +295,14 @@ func (m *Model) renderPatcherPage(theme gfx.Theme) {
 
 		ui.Divider()
 
+		if m.patching {
+			phase := m.patchingPhase
+			if phase == "" {
+				phase = "正在处理补丁..."
+			}
+			ProgressRow(theme, phase, "大体积 DLL 扫描与备份可能需要数秒，请稍候...", -1, nil)
+		}
+
 		ui.Row().FillWidth().Gap(12).Items(ui.Center).Children(func() {
 			canPatch := !m.patching && (m.inspection.Status == patcher.StatusExact || m.inspection.Status == patcher.StatusPattern)
 			patchBtn := ui.Button("安装补丁").Primary()
@@ -357,6 +367,9 @@ func (m *Model) renderPatcherPage(theme gfx.Theme) {
 				}
 			}
 		})
+		if m.updatingRules {
+			ProgressRow(theme, "正在在线更新补丁规则...", "正在从镜像站拉取最新补丁规则（超时 20 秒）...", -1, nil)
+		}
 	})
 
 	// Operation logs

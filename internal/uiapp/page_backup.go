@@ -28,6 +28,9 @@ func (m *Model) refreshBackupManifest() {
 }
 
 func (m *Model) startPreviewBackupDiff() {
+	if m.backupDiffing || m.backingUp || m.backupVerifying {
+		return
+	}
 	src := strings.TrimSpace(m.backupSrc)
 	dst := strings.TrimSpace(m.backupDst)
 	if src == "" || dst == "" {
@@ -35,10 +38,12 @@ func (m *Model) startPreviewBackupDiff() {
 		return
 	}
 	scope := m.backupScope
+	m.backupDiffing = true
 	m.backupDiffStatus = "正在计算待备份差异..."
 	go func() {
 		diff, err := storage.CompareBackupDiff(src, dst, scope)
 		m.post(func() {
+			m.backupDiffing = false
 			if err != nil {
 				m.backupDiffStatus = "差异预检失败: " + err.Error()
 				m.toast("预检失败", err.Error(), ui.ToastError)
@@ -283,7 +288,7 @@ func (m *Model) renderBackupPage(theme gfx.Theme) {
 		ui.Divider()
 
 		if m.backingUp || m.backupVerifying {
-			var frac float32
+			frac := float32(-1)
 			if m.backupProgress.TotalFiles > 0 {
 				frac = float32(m.backupProgress.DoneFiles) / float32(m.backupProgress.TotalFiles)
 			}
@@ -293,35 +298,40 @@ func (m *Model) renderBackupPage(theme gfx.Theme) {
 					m.backupCancel()
 				}
 			})
+		} else if m.backupDiffing {
+			ProgressRow(theme, "正在预检备份差异...", "正在扫描目录并对比备份清单，文件较多时可能需要数秒...", -1, nil)
 		}
 
 		ui.Row().FillWidth().Gap(8).Items(ui.Center).Children(func() {
+			backupBusy := m.backingUp || m.backupVerifying || m.backupDiffing
 			startBtn := ui.Button("开始增量备份").Primary()
-			if m.backingUp || m.backupVerifying {
+			if backupBusy {
 				startBtn = startBtn.Disabled(true)
 			}
-			if startBtn.Clicked() && !m.backingUp && !m.backupVerifying {
+			if startBtn.Clicked() && !backupBusy {
 				m.startIncrementalBackup()
 			}
 			diffBtn := ui.Button("预检差异").Outline()
-			if m.backingUp || m.backupVerifying {
+			if m.backupDiffing {
+				diffBtn = ui.Button("预检中...").Outline().Disabled(true)
+			} else if backupBusy {
 				diffBtn = diffBtn.Disabled(true)
 			}
-			if diffBtn.Clicked() && !m.backingUp && !m.backupVerifying {
+			if diffBtn.Clicked() && !backupBusy {
 				m.startPreviewBackupDiff()
 			}
 			verifyBtn := ui.Button("校验完整性").Outline()
-			if m.backingUp || m.backupVerifying || m.backupManifest == nil {
+			if backupBusy || m.backupManifest == nil {
 				verifyBtn = verifyBtn.Disabled(true)
 			}
-			if verifyBtn.Clicked() && !m.backingUp && !m.backupVerifying && m.backupManifest != nil {
+			if verifyBtn.Clicked() && !backupBusy && m.backupManifest != nil {
 				m.startVerifyBackup()
 			}
 			restoreBtn := ui.Button("从备份还原").Outline()
-			if m.backingUp || m.backupVerifying || m.backupManifest == nil {
+			if backupBusy || m.backupManifest == nil {
 				restoreBtn = restoreBtn.Disabled(true)
 			}
-			if restoreBtn.Clicked() && !m.backingUp && !m.backupVerifying && m.backupManifest != nil {
+			if restoreBtn.Clicked() && !backupBusy && m.backupManifest != nil {
 				m.confirmBackupRestore = true
 			}
 			ui.Spacer()

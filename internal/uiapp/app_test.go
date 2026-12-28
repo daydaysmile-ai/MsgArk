@@ -1,6 +1,7 @@
 package uiapp
 
 import (
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -630,5 +631,228 @@ func TestStorageCheckboxesClickAndScrollbars(t *testing.T) {
 	}
 	if m.previewModalOpen {
 		t.Fatalf("expected previewModalOpen == false after clicking 关闭")
+	}
+}
+
+func TestPreviewModalNoteWrapsWithinModalBounds(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	m := NewModel()
+	m.shortcutModalOpen = false
+	var delivery app.Delivery
+	driver, err := app.NewDriver(NewConfig(m, &delivery), nil)
+	if err != nil {
+		t.Fatalf("app.NewDriver failed: %v", err)
+	}
+	defer driver.Close()
+
+	fe := storage.FileEntry{
+		Path:    `D:\WeChat\WeChat Files\xwechat_files\acc\business\emoticon\Persist\d1\d136a8ec585566baed64364ff8ee3e96`,
+		RelPath: `business\emoticon\Persist\d1\d136a8ec585566baed64364ff8ee3e96`,
+		Name:    "d136a8ec585566baed64364ff8ee3e96",
+		Size:    354 * 1024,
+		ModTime: time.Now(),
+	}
+	m.openFilePreview(fe, storage.ExplainFile(fe.RelPath))
+	if err := driver.Paint(); err != nil {
+		t.Fatalf("Paint preview modal failed: %v", err)
+	}
+
+	snap := driver.Snapshot()
+	var modalLayer uint16
+	var hasModal bool
+	for _, txt := range snap.Texts {
+		if txt.Value == "文件预览" && (!hasModal || txt.Layer > modalLayer) {
+			modalLayer = txt.Layer
+			hasModal = true
+		}
+	}
+	if !hasModal {
+		t.Fatalf("missing 文件预览 modal title text")
+	}
+	var matchedLines int
+	for i, txt := range snap.Texts {
+		if txt.Layer != modalLayer {
+			continue
+		}
+		val := strings.TrimSpace(txt.Value)
+		if val == "" || !strings.Contains(m.previewModalNote, val) {
+			continue
+		}
+		w := snap.TextWidths[i]
+		if w <= 0 {
+			t.Fatalf("expected positive measured width for preview note line %q", val)
+		}
+		left := txt.Bounds.X
+		right := left + w
+		if left < 220 || right > 860 {
+			t.Fatalf("preview note line %q overflows modal bounds: left=%.1f right=%.1f (width=%.1f, expected within [220, 860])",
+				val, left, right, w)
+		}
+		matchedLines++
+	}
+	if matchedLines < 2 {
+		t.Fatalf("expected previewModalNote to wrap into at least 2 lines, got %d (note=%q)", matchedLines, m.previewModalNote)
+	}
+}
+
+func TestSlowOperationsRenderProgressFeedback(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	m := NewModel()
+	m.shortcutModalOpen = false
+	var delivery app.Delivery
+	driver, err := app.NewDriver(NewConfig(m, &delivery), nil)
+	if err != nil {
+		t.Fatalf("app.NewDriver failed: %v", err)
+	}
+	defer driver.Close()
+
+	// 1. Pinned cleanup progress bar with cancel button on PageStorage
+	m.active = PageStorage
+	m.cleaning = true
+	m.cleanCancel = func() {}
+	m.cleanProgress = storage.CleanProgress{
+		Phase:       "正在移入回收站...",
+		Done:        500,
+		Total:       17214,
+		Freed:       128 * 1024 * 1024,
+		CurrentFile: "257_t.dat",
+	}
+	if err := driver.Paint(); err != nil {
+		t.Fatalf("Paint cleaning progress failed: %v", err)
+	}
+	snap := driver.Snapshot()
+	var foundPhase, foundCancel bool
+	for _, txt := range snap.Texts {
+		if strings.Contains(txt.Value, "正在移入回收站...") {
+			foundPhase = true
+		}
+	}
+	for _, h := range snap.Hits {
+		if h.Label == "取消" {
+			foundCancel = true
+		}
+	}
+	if !foundPhase || !foundCancel {
+		t.Fatalf("expected pinned progress phase and 取消 hit: foundPhase=%v foundCancel=%v", foundPhase, foundCancel)
+	}
+
+	// 2. Account deletion pinned indeterminate progress
+	m.cleaning = false
+	m.cleanCancel = nil
+	m.deletingAccount = true
+	m.deleteAccountTarget = storage.AccountDir{DisplayName: "wxid_demo"}
+	if err := driver.Paint(); err != nil {
+		t.Fatalf("Paint deletingAccount progress failed: %v", err)
+	}
+	foundDel := false
+	for _, txt := range driver.Snapshot().Texts {
+		if strings.Contains(txt.Value, "正在将账号目录移入回收站...") {
+			foundDel = true
+		}
+	}
+	if !foundDel {
+		t.Fatalf("expected deletingAccount pinned progress text")
+	}
+
+	// 3. Patcher & rule update progress
+	m.deletingAccount = false
+	m.active = PagePatcher
+	m.patching = true
+	m.patchingPhase = "正在为 Weixin 安装补丁..."
+	m.updatingRules = true
+	if err := driver.Paint(); err != nil {
+		t.Fatalf("Paint patcher progress failed: %v", err)
+	}
+
+	// 4. Multi-instance mutex unlock progress
+	m.patching = false
+	m.updatingRules = false
+	m.active = PageMulti
+	m.procUnlocking = true
+	m.multiUnlockTotal = 2
+	m.multiUnlockDone = 1
+	m.multiUnlockCurrentPID = 1234
+	if err := driver.Paint(); err != nil {
+		t.Fatalf("Paint multi unlock progress failed: %v", err)
+	}
+
+	// 5. Backup diff preview progress
+	m.procUnlocking = false
+	m.active = PageBackup
+	m.backupDiffing = true
+	if err := driver.Paint(); err != nil {
+		t.Fatalf("Paint backup diff progress failed: %v", err)
+	}
+	m.backupDiffing = false
+
+	// 6. confirmRecycleRisk modal text wraps cleanly within 520px modal bounds ([280, 800] at 1080px width)
+	m.active = PageStorage
+	now := time.Now()
+	highFile := storage.FileEntry{
+		Path:    `D:\wx\business\migrate\local\p\big.bin`,
+		RelPath: `business\migrate\local\p\big.bin`,
+		Name:    "big.bin",
+		Size:    10 * 1024 * 1024,
+		ModTime: now,
+	}
+	encFile := storage.FileEntry{
+		Path:    `D:\wx\msg\attach\abc\2026-04\Img\257_t.dat`,
+		RelPath: `msg\attach\abc\2026-04\Img\257_t.dat`,
+		Name:    "257_t.dat",
+		Size:    256 * 1024,
+		ModTime: now,
+	}
+	m.scanReport = &storage.ScanReport{
+		Root: `D:\wx`,
+		DuplicateGroups: []storage.DuplicateGroup{
+			{Hash: "h1", FileSize: highFile.Size, KeepIndex: 0, Files: []storage.FileEntry{highFile, highFile}},
+			{Hash: "h2", FileSize: encFile.Size, KeepIndex: 0, Files: []storage.FileEntry{encFile, encFile}},
+		},
+	}
+	m.dupFileChecks = [][]bool{
+		{true, false},
+		{true, false},
+	}
+	m.confirmRecycleRisk = true
+	if err := driver.Paint(); err != nil {
+		t.Fatalf("Paint confirmRecycleRisk modal failed: %v", err)
+	}
+	riskSnap := driver.Snapshot()
+	var modalLayer uint16
+	var hasModal bool
+	for _, txt := range riskSnap.Texts {
+		if txt.Value == "风险提示：包含需谨慎清理的文件" && (!hasModal || txt.Layer > modalLayer) {
+			modalLayer = txt.Layer
+			hasModal = true
+		}
+	}
+	if !hasModal {
+		t.Fatalf("missing confirmRecycleRisk modal title text")
+	}
+	checkedWarningLines := 0
+	for i, txt := range riskSnap.Texts {
+		if txt.Layer != modalLayer {
+			continue
+		}
+		val := strings.TrimSpace(txt.Value)
+		if val == "" {
+			continue
+		}
+		if strings.HasPrefix(val, "•") || strings.Contains(val, "高风险") || strings.Contains(val, "加密图片") || strings.Contains(val, "强烈建议") {
+			w := riskSnap.TextWidths[i]
+			if w <= 0 {
+				continue
+			}
+			left := txt.Bounds.X
+			right := left + w
+			if left < 280 || right > 800 {
+				t.Fatalf("confirmRecycleRisk line %q overflows modal bounds: left=%.1f right=%.1f (expected within [280, 800])",
+					val, left, right)
+			}
+			checkedWarningLines++
+		}
+	}
+	if checkedWarningLines < 3 {
+		t.Fatalf("expected at least 3 checked warning lines in confirmRecycleRisk modal, got %d", checkedWarningLines)
 	}
 }

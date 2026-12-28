@@ -55,6 +55,9 @@ func (m *Model) startUnlockAllMutex() {
 		pids[i] = p.PID
 	}
 	m.procUnlocking = true
+	m.multiUnlockDone = 0
+	m.multiUnlockTotal = len(pids)
+	m.multiUnlockCurrentPID = pids[0]
 	m.multiStatus = "正在扫描并解除微信互斥句柄（已启用超时保护）..."
 	go func() {
 		type outcome struct {
@@ -64,10 +67,20 @@ func (m *Model) startUnlockAllMutex() {
 		}
 		results := make([]outcome, 0, len(pids))
 		totalClosed := 0
-		for _, pid := range pids {
+		for i, pid := range pids {
+			curPID := pid
+			curDone := i
+			m.post(func() {
+				m.multiUnlockCurrentPID = curPID
+				m.multiUnlockDone = curDone
+			})
 			n, err := multiinstance.CloseMutexHandles(pid)
 			results = append(results, outcome{pid: pid, closed: n, err: err})
 			totalClosed += n
+			doneAfter := i + 1
+			m.post(func() {
+				m.multiUnlockDone = doneAfter
+			})
 		}
 		m.post(func() {
 			m.procUnlocking = false
@@ -90,7 +103,7 @@ func (m *Model) startUnlockAllMutex() {
 			}
 			if errCount > 0 && totalClosed == 0 {
 				m.multiStatus = "解除失败：请以管理员身份运行本工具后重试"
-				m.toast("解除互斥锁失败", "请以管理员身份重启 WeToolbox", ui.ToastError)
+				m.toast("解除互斥锁失败", "请以管理员身份重启 MsgArk", ui.ToastError)
 			} else {
 				m.multiStatus = fmt.Sprintf("操作完成：共关闭 %d 个互斥句柄，现在可以直接启动新的微信实例", totalClosed)
 				m.toast("互斥锁已处理", fmt.Sprintf("已关闭 %d 个句柄", totalClosed), ui.ToastSuccess)
@@ -125,13 +138,15 @@ func (m *Model) renderMultiPage(theme gfx.Theme) {
 			ui.Row().Gap(8).Shrink(0).Children(func() {
 				rf := ui.Button("刷新进程").Outline()
 				if m.procScanning {
-					rf = rf.Disabled(true)
+					rf = ui.Button("刷新中...").Outline().Disabled(true)
 				}
 				if rf.Clicked() && !m.procScanning {
 					m.startRefreshProcs()
 				}
 				ul := ui.Button("一键解除互斥锁").Primary()
-				if m.procUnlocking || len(m.procs) == 0 {
+				if m.procUnlocking {
+					ul = ui.Button("正在解除...").Primary().Disabled(true)
+				} else if len(m.procs) == 0 {
 					ul = ul.Disabled(true)
 				}
 				if ul.Clicked() && !m.procUnlocking && len(m.procs) > 0 {
@@ -139,6 +154,19 @@ func (m *Model) renderMultiPage(theme gfx.Theme) {
 				}
 			})
 		})
+
+		if m.procUnlocking {
+			frac := float32(-1)
+			detail := fmt.Sprintf("正在处理 PID %d...", m.multiUnlockCurrentPID)
+			if m.multiUnlockTotal > 0 {
+				frac = float32(m.multiUnlockDone) / float32(m.multiUnlockTotal)
+				detail = fmt.Sprintf("进度 %d / %d · 正在处理 PID %d（已启用 120ms 防卡死超时）",
+					m.multiUnlockDone, m.multiUnlockTotal, m.multiUnlockCurrentPID)
+			}
+			ProgressRow(theme, "正在解除微信互斥锁...", detail, frac, nil)
+		} else if m.procScanning {
+			ProgressRow(theme, "正在扫描微信进程...", "正在枚举运行中的 Weixin.exe / WeChat.exe 实例...", -1, nil)
+		}
 
 		if len(m.procs) == 0 {
 			EmptyState(theme, "未检测到运行中的微信", "请先启动微信后再点击「刷新进程」与「一键解除互斥锁」。")

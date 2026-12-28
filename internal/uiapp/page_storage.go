@@ -3,6 +3,7 @@ package uiapp
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -642,13 +643,30 @@ func (m *Model) addWhitelistAndNotify(rule string) {
 	}
 }
 
+func (m *Model) beginCleanOp(phase string, total int) (context.Context, func(storage.CleanProgress)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cleaning = true
+	m.cleanCancel = cancel
+	m.cleanProgress = storage.CleanProgress{Phase: phase, Total: total}
+	m.storageStatus = phase
+	onProg := func(p storage.CleanProgress) {
+		p.Phase = phase
+		m.post(func() {
+			m.cleanProgress = p
+		})
+	}
+	return ctx, onProg
+}
+
 func (m *Model) startDupCleanup(mode string) {
-	if m.cleaning || m.scanReport == nil {
+	if m.cleaning || m.deletingAccount || m.scanReport == nil {
 		return
 	}
 	var targets []storage.HardlinkGroup
 	var skippedAll int
 	var paths []string
+	total := 0
+	phase := "正在移入回收站..."
 	actionLabel := "重复文件移入回收站"
 	detailLabel := ""
 
@@ -663,6 +681,10 @@ func (m *Model) startDupCleanup(mode string) {
 			}
 			return
 		}
+		for _, t := range targets {
+			total += len(t.LinkPaths)
+		}
+		phase = "正在硬链接去重..."
 		actionLabel = "硬链接去重"
 		detailLabel = fmt.Sprintf("%d 组硬链接去重", len(targets))
 	case "permanent":
@@ -671,6 +693,8 @@ func (m *Model) startDupCleanup(mode string) {
 			m.toast("未勾选文件", "请先勾选要彻底删除的重复文件", ui.ToastWarning)
 			return
 		}
+		total = len(paths)
+		phase = "正在彻底删除重复文件..."
 		actionLabel = "彻底删除重复文件"
 		detailLabel = fmt.Sprintf("%d 个已勾选文件", len(paths))
 	default:
@@ -679,23 +703,40 @@ func (m *Model) startDupCleanup(mode string) {
 			m.toast("未勾选文件", "请先勾选要移入回收站的重复文件", ui.ToastWarning)
 			return
 		}
+		total = len(paths)
 		detailLabel = fmt.Sprintf("%d 个已勾选文件", len(paths))
 	}
 
-	m.cleaning = true
+	ctx, onProg := m.beginCleanOp(phase, total)
 	go func() {
 		var res storage.CleanResult
 		var err error
 		switch mode {
 		case "hardlink":
-			res, err = storage.HardlinkDeduplicateTargets(targets)
+			res, err = storage.HardlinkDeduplicateTargetsWithProgress(ctx, targets, onProg)
 		case "permanent":
-			res, err = storage.DeletePermanently(paths)
+			res, err = storage.DeletePermanentlyWithProgress(ctx, paths, onProg)
 		default:
-			res, err = storage.MoveToRecycleBin(paths)
+			res, err = storage.MoveToRecycleBinWithProgress(ctx, paths, onProg)
 		}
 		m.post(func() {
 			m.cleaning = false
+			m.cleanCancel = nil
+			if errors.Is(err, context.Canceled) {
+				if res.Processed > 0 {
+					m.settings.RecordCleanup(actionLabel+"（已取消）", detailLabel, res.Processed, res.Freed)
+					m.saveSettings()
+					if mode == "hardlink" {
+						m.applyCleanResultToReport(nil, res.SucceededPaths)
+					} else {
+						m.applyCleanResultToReport(res.SucceededPaths, nil)
+					}
+				}
+				msg := fmt.Sprintf("已取消：此前已完成 %d 个文件（释放 %s）", res.Processed, storage.FormatBytes(res.Freed))
+				m.storageStatus = msg
+				m.toast("已停止操作", msg, ui.ToastInfo)
+				return
+			}
 			if err != nil {
 				m.toast("清理失败", err.Error(), ui.ToastError)
 				return
@@ -724,15 +765,27 @@ func (m *Model) startDupCleanup(mode string) {
 }
 
 func (m *Model) startCleanCache() {
-	if m.cleaning || m.scanReport == nil {
+	if m.cleaning || m.deletingAccount || m.scanReport == nil {
 		return
 	}
 	rep := m.scanReport
-	m.cleaning = true
+	ctx, onProg := m.beginCleanOp("正在清理缓存（移入回收站）...", len(rep.CacheFiles))
 	go func() {
-		res, err := storage.CleanCache(rep, true)
+		res, err := storage.CleanCacheWithProgress(ctx, rep, true, onProg)
 		m.post(func() {
 			m.cleaning = false
+			m.cleanCancel = nil
+			if errors.Is(err, context.Canceled) {
+				if res.Processed > 0 {
+					m.settings.RecordCleanup("清理缓存（已取消）", rep.Root, res.Processed, res.Freed)
+					m.saveSettings()
+					m.applyCleanResultToReport(res.SucceededPaths, nil)
+				}
+				msg := fmt.Sprintf("已取消缓存清理：此前已清理 %d 个文件（释放 %s）", res.Processed, storage.FormatBytes(res.Freed))
+				m.storageStatus = msg
+				m.toast("已停止操作", msg, ui.ToastInfo)
+				return
+			}
 			if err != nil {
 				m.toast("清理缓存失败", err.Error(), ui.ToastError)
 				return
@@ -748,7 +801,7 @@ func (m *Model) startCleanCache() {
 }
 
 func (m *Model) startLargeAction(mode, dstDir string) {
-	if m.cleaning || m.scanReport == nil {
+	if m.cleaning || m.deletingAccount || m.scanReport == nil {
 		return
 	}
 	var paths []string
@@ -762,23 +815,39 @@ func (m *Model) startLargeAction(mode, dstDir string) {
 		return
 	}
 	byMonth := m.largeMoveByMonth
-	m.cleaning = true
+	actionLabel := "大文件移入回收站"
+	phase := "正在将大文件移入回收站..."
+	if mode == "move" {
+		actionLabel = "大文件迁出归档"
+		phase = "正在迁出大文件..."
+	}
+	ctx, onProg := m.beginCleanOp(phase, len(paths))
 	go func() {
 		var res storage.CleanResult
 		var err error
-		actionLabel := "大文件移入回收站"
 		if mode == "move" {
-			actionLabel = "大文件迁出归档"
 			if byMonth {
-				res, err = storage.MoveFilesToDirByMonth(paths, dstDir)
+				res, err = storage.MoveFilesToDirByMonthWithProgress(ctx, paths, dstDir, onProg)
 			} else {
-				res, err = storage.MoveFilesToDir(paths, dstDir)
+				res, err = storage.MoveFilesToDirWithProgress(ctx, paths, dstDir, onProg)
 			}
 		} else {
-			res, err = storage.MoveToRecycleBin(paths)
+			res, err = storage.MoveToRecycleBinWithProgress(ctx, paths, onProg)
 		}
 		m.post(func() {
 			m.cleaning = false
+			m.cleanCancel = nil
+			if errors.Is(err, context.Canceled) {
+				if res.Processed > 0 {
+					m.settings.RecordCleanup(actionLabel+"（已取消）", dstDir, res.Processed, res.Freed)
+					m.saveSettings()
+					m.applyCleanResultToReport(res.SucceededPaths, nil)
+				}
+				msg := fmt.Sprintf("已取消：此前已完成 %d 个文件（%s）", res.Processed, storage.FormatBytes(res.Freed))
+				m.storageStatus = msg
+				m.toast("已停止操作", msg, ui.ToastInfo)
+				return
+			}
 			if err != nil {
 				m.toast("处理失败", err.Error(), ui.ToastError)
 				return
@@ -794,18 +863,30 @@ func (m *Model) startLargeAction(mode, dstDir string) {
 }
 
 func (m *Model) startCleanMonth(ms storage.MonthStat) {
-	if m.cleaning || len(ms.Files) == 0 {
+	if m.cleaning || m.deletingAccount || len(ms.Files) == 0 {
 		return
 	}
 	paths := make([]string, 0, len(ms.Files))
 	for _, f := range ms.Files {
 		paths = append(paths, f.Path)
 	}
-	m.cleaning = true
+	ctx, onProg := m.beginCleanOp(fmt.Sprintf("正在清理 %s 文件（移入回收站）...", ms.Month), len(paths))
 	go func() {
-		res, err := storage.MoveToRecycleBin(paths)
+		res, err := storage.MoveToRecycleBinWithProgress(ctx, paths, onProg)
 		m.post(func() {
 			m.cleaning = false
+			m.cleanCancel = nil
+			if errors.Is(err, context.Canceled) {
+				if res.Processed > 0 {
+					m.settings.RecordCleanup("按月清理（已取消）", ms.Month, res.Processed, res.Freed)
+					m.saveSettings()
+					m.applyCleanResultToReport(res.SucceededPaths, nil)
+				}
+				msg := fmt.Sprintf("已取消清理 %s：此前已处理 %d 个文件（释放 %s）", ms.Month, res.Processed, storage.FormatBytes(res.Freed))
+				m.storageStatus = msg
+				m.toast("已停止操作", msg, ui.ToastInfo)
+				return
+			}
 			if err != nil {
 				m.toast("按月清理失败", err.Error(), ui.ToastError)
 				return
@@ -821,18 +902,30 @@ func (m *Model) startCleanMonth(ms storage.MonthStat) {
 }
 
 func (m *Model) startMoveMonth(ms storage.MonthStat, dstDir string) {
-	if m.cleaning || len(ms.Files) == 0 {
+	if m.cleaning || m.deletingAccount || len(ms.Files) == 0 {
 		return
 	}
 	paths := make([]string, 0, len(ms.Files))
 	for _, f := range ms.Files {
 		paths = append(paths, f.Path)
 	}
-	m.cleaning = true
+	ctx, onProg := m.beginCleanOp(fmt.Sprintf("正在迁出 %s 文件...", ms.Month), len(paths))
 	go func() {
-		res, err := storage.MoveFilesToDir(paths, dstDir)
+		res, err := storage.MoveFilesToDirWithProgress(ctx, paths, dstDir, onProg)
 		m.post(func() {
 			m.cleaning = false
+			m.cleanCancel = nil
+			if errors.Is(err, context.Canceled) {
+				if res.Processed > 0 {
+					m.settings.RecordCleanup("按月迁出（已取消）", ms.Month+" -> "+dstDir, res.Processed, res.Freed)
+					m.saveSettings()
+					m.applyCleanResultToReport(res.SucceededPaths, nil)
+				}
+				msg := fmt.Sprintf("已取消迁出 %s：此前已迁出 %d 个文件（%s）", ms.Month, res.Processed, storage.FormatBytes(res.Freed))
+				m.storageStatus = msg
+				m.toast("已停止操作", msg, ui.ToastInfo)
+				return
+			}
 			if err != nil {
 				m.toast("按月迁出失败", err.Error(), ui.ToastError)
 				return
@@ -848,7 +941,7 @@ func (m *Model) startMoveMonth(ms storage.MonthStat, dstDir string) {
 }
 
 func (m *Model) startMonthSelectedAction(ms storage.MonthStat, mode, dstDir string) {
-	if m.cleaning || len(ms.Files) == 0 {
+	if m.cleaning || m.deletingAccount || len(ms.Files) == 0 {
 		return
 	}
 	var paths []string
@@ -861,21 +954,37 @@ func (m *Model) startMonthSelectedAction(ms storage.MonthStat, mode, dstDir stri
 		m.toast("未勾选文件", "请先勾选要处理的本月文件", ui.ToastWarning)
 		return
 	}
-	m.cleaning = true
+	actionLabel := "月度明细移入回收站"
+	detail := ms.Month
+	phase := "正在将本月所选文件移入回收站..."
+	if mode == "move" {
+		actionLabel = "月度明细迁出归档"
+		detail = ms.Month + " -> " + dstDir
+		phase = "正在迁出本月所选文件..."
+	}
+	ctx, onProg := m.beginCleanOp(phase, len(paths))
 	go func() {
 		var res storage.CleanResult
 		var err error
-		actionLabel := "月度明细移入回收站"
-		detail := ms.Month
 		if mode == "move" {
-			actionLabel = "月度明细迁出归档"
-			detail = ms.Month + " -> " + dstDir
-			res, err = storage.MoveFilesToDir(paths, dstDir)
+			res, err = storage.MoveFilesToDirWithProgress(ctx, paths, dstDir, onProg)
 		} else {
-			res, err = storage.MoveToRecycleBin(paths)
+			res, err = storage.MoveToRecycleBinWithProgress(ctx, paths, onProg)
 		}
 		m.post(func() {
 			m.cleaning = false
+			m.cleanCancel = nil
+			if errors.Is(err, context.Canceled) {
+				if res.Processed > 0 {
+					m.settings.RecordCleanup(actionLabel+"（已取消）", detail, res.Processed, res.Freed)
+					m.saveSettings()
+					m.applyCleanResultToReport(res.SucceededPaths, nil)
+				}
+				msg := fmt.Sprintf("已取消：此前已完成 %d 个文件（%s）", res.Processed, storage.FormatBytes(res.Freed))
+				m.storageStatus = msg
+				m.toast("已停止操作", msg, ui.ToastInfo)
+				return
+			}
 			if err != nil {
 				m.toast("处理失败", err.Error(), ui.ToastError)
 				return
@@ -1028,16 +1137,16 @@ func (m *Model) renderStoragePage(theme gfx.Theme) {
 				_ = winutil.OpenInExplorer(m.storageRoot)
 			}
 			scanBtn := ui.Button("开始扫描").Primary().Shrink(0)
-			if m.scanningStorage || m.cleaning {
+			if m.scanningStorage || m.cleaning || m.deletingAccount {
 				scanBtn = scanBtn.Disabled(true)
 			}
-			if scanBtn.Clicked() && !m.scanningStorage && !m.cleaning {
+			if scanBtn.Clicked() && !m.scanningStorage && !m.cleaning && !m.deletingAccount {
 				m.startStorageScan()
 			}
 		})
 
 		if m.scanningStorage {
-			frac := float32(0.0)
+			frac := float32(-1)
 			if m.scanProgress.TotalFiles > 0 {
 				frac = float32(m.scanProgress.ScannedFiles) / float32(m.scanProgress.TotalFiles)
 			}
@@ -1073,10 +1182,10 @@ func (m *Model) renderStoragePage(theme gfx.Theme) {
 			ui.Row().FillWidth().Items(ui.Center).Justify(ui.Between).Children(func() {
 				ui.Text("空间分类占比").Weight(gfx.WeightMedium)
 				cleanBtn := ui.Button("一键清理缓存").Outline()
-				if m.cleaning || len(m.scanReport.CacheFiles) == 0 {
+				if m.cleaning || m.deletingAccount || len(m.scanReport.CacheFiles) == 0 {
 					cleanBtn = cleanBtn.Disabled(true)
 				}
-				if cleanBtn.Clicked() && !m.cleaning && len(m.scanReport.CacheFiles) > 0 {
+				if cleanBtn.Clicked() && !m.cleaning && !m.deletingAccount && len(m.scanReport.CacheFiles) > 0 {
 					m.confirmCleanCache = true
 				}
 			})
@@ -1419,17 +1528,30 @@ func (m *Model) renderDuplicatesCard(theme gfx.Theme) {
 				ui.Text("勾选要删除/去重的文件（不勾的保留），或点击「智能推荐」").Muted().FontSize(theme.Metrics.FontSizeS)
 			}
 			ui.Spacer()
-			if ui.Button(fmt.Sprintf("移入回收站 (%d)", fileCnt)).Outline().Clicked() && fileCnt > 0 {
+			busy := m.cleaning || m.deletingAccount
+			recycleBtn := ui.Button(fmt.Sprintf("移入回收站 (%d)", fileCnt)).Outline()
+			hardlinkBtn := ui.Button("硬链接去重（推荐）").Primary()
+			permBtn := ui.Button("彻底删除").Danger()
+			if busy {
+				recycleBtn = recycleBtn.Disabled(true)
+				hardlinkBtn = ui.Button("处理中...").Primary().Disabled(true)
+				permBtn = permBtn.Disabled(true)
+			} else if fileCnt == 0 {
+				recycleBtn = recycleBtn.Disabled(true)
+				hardlinkBtn = hardlinkBtn.Disabled(true)
+				permBtn = permBtn.Disabled(true)
+			}
+			if recycleBtn.Clicked() && !busy && fileCnt > 0 {
 				if highCnt > 0 || encCnt > 0 || allCheckedGroups > 0 {
 					m.confirmRecycleRisk = true
 				} else {
 					m.startDupCleanup("recycle")
 				}
 			}
-			if ui.Button("硬链接去重（推荐）").Primary().Clicked() && fileCnt > 0 {
+			if hardlinkBtn.Clicked() && !busy && fileCnt > 0 {
 				m.startDupCleanup("hardlink")
 			}
-			if ui.Button("彻底删除").Danger().Clicked() && fileCnt > 0 {
+			if permBtn.Clicked() && !busy && fileCnt > 0 {
 				m.confirmHardDelete = true
 			}
 		})
@@ -1731,13 +1853,23 @@ func (m *Model) renderLargeFilesCard(theme gfx.Theme) {
 				m.largeSelection.Clear()
 			}
 			ui.Spacer()
+			busy := m.cleaning || m.deletingAccount
 			_ = ui.Checkbox(&m.largeMoveByMonth, "按月分目录").Changed()
-			if ui.Button("迁出到目录").Outline().Clicked() && selCnt > 0 {
+			moveBtn := ui.Button("迁出到目录").Outline()
+			recBtn := ui.Button(fmt.Sprintf("移入回收站 (%d)", selCnt)).Primary()
+			if busy {
+				moveBtn = moveBtn.Disabled(true)
+				recBtn = ui.Button("处理中...").Primary().Disabled(true)
+			} else if selCnt == 0 {
+				moveBtn = moveBtn.Disabled(true)
+				recBtn = recBtn.Disabled(true)
+			}
+			if moveBtn.Clicked() && !busy && selCnt > 0 {
 				m.pickFolder("选择大文件归档迁出目录", func(dir string) {
 					m.startLargeAction("move", dir)
 				})
 			}
-			if ui.Button(fmt.Sprintf("移入回收站 (%d)", selCnt)).Primary().Clicked() && selCnt > 0 {
+			if recBtn.Clicked() && !busy && selCnt > 0 {
 				m.startLargeAction("recycle", "")
 			}
 		})
@@ -1810,12 +1942,19 @@ func (m *Model) renderMonthlyAndHistoryCards(theme gfx.Theme) {
 						if ui.Button(detailLabel).Ghost().Shrink(0).Clicked() {
 							toggleMonth(target.Month)
 						}
-						if ui.Button("迁出").Ghost().Shrink(0).Clicked() {
+						busy := m.cleaning || m.deletingAccount
+						moveMonBtn := ui.Button("迁出").Ghost().Shrink(0)
+						cleanMonBtn := ui.Button("清理该月").Outline().Shrink(0)
+						if busy {
+							moveMonBtn = moveMonBtn.Disabled(true)
+							cleanMonBtn = cleanMonBtn.Disabled(true)
+						}
+						if moveMonBtn.Clicked() && !busy {
 							m.pickFolder("选择 "+target.Month+" 归档迁出目录", func(dir string) {
 								m.startMoveMonth(target, dir)
 							})
 						}
-						if ui.Button("清理该月").Outline().Shrink(0).Clicked() {
+						if cleanMonBtn.Clicked() && !busy {
 							m.cleanMonthTarget = target
 							m.confirmCleanMonth = true
 						}
@@ -2165,13 +2304,23 @@ func (m *Model) renderMonthDetailCard(theme gfx.Theme, ms storage.MonthStat) {
 				m.monthSelection.Clear()
 			}
 			ui.Spacer()
-			if ui.Button("迁出所选").Outline().Clicked() && selCnt > 0 {
+			busy := m.cleaning || m.deletingAccount
+			moveSelBtn := ui.Button("迁出所选").Outline()
+			recSelBtn := ui.Button(fmt.Sprintf("移入回收站 (%d)", selCnt)).Primary()
+			if busy {
+				moveSelBtn = moveSelBtn.Disabled(true)
+				recSelBtn = ui.Button("处理中...").Primary().Disabled(true)
+			} else if selCnt == 0 {
+				moveSelBtn = moveSelBtn.Disabled(true)
+				recSelBtn = recSelBtn.Disabled(true)
+			}
+			if moveSelBtn.Clicked() && !busy && selCnt > 0 {
 				target := ms
 				m.pickFolder("选择 "+target.Month+" 所选文件归档目录", func(dir string) {
 					m.startMonthSelectedAction(target, "move", dir)
 				})
 			}
-			if ui.Button(fmt.Sprintf("移入回收站 (%d)", selCnt)).Primary().Clicked() && selCnt > 0 {
+			if recSelBtn.Clicked() && !busy && selCnt > 0 {
 				m.startMonthSelectedAction(ms, "recycle", "")
 			}
 		})

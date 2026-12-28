@@ -163,14 +163,16 @@ func NavItem(theme gfx.Theme, key, label, hint string, active bool) ui.Box {
 }
 
 // ProgressRow renders a labeled horizontal progress bar with optional cancel button.
+// Passing a negative frac renders an indeterminate sliding bar.
 func ProgressRow(theme gfx.Theme, phase, detail string, frac float32, onCancel func()) {
 	ui.Column().FillWidth().Pad(12).Gap(8).
 		Radius(theme.Metrics.RadiusControl).
 		Background(theme.Muted.WithAlpha(0.5)).
+		Border(1, theme.Border).
 		Children(func() {
 			ui.Row().FillWidth().Items(ui.Center).Gap(8).Children(func() {
 				ui.Spinner().Shrink(0)
-				ui.Text(phase).Weight(gfx.WeightMedium)
+				ui.Text(phase).Weight(gfx.WeightMedium).Shrink(0)
 				ui.Text(detail).Muted().FontSize(theme.Metrics.FontSizeS).Grow(1).Ellipsis()
 				if onCancel != nil {
 					if ui.Button("取消").Outline().Shrink(0).Clicked() {
@@ -178,6 +180,13 @@ func ProgressRow(theme gfx.Theme, phase, detail string, frac float32, onCancel f
 					}
 				}
 			})
-			ui.Progress(frac).FillWidth().Height(8).Label(phase)
+			if frac < 0 {
+				ui.Progress(0).Indeterminate().FillWidth().Height(8).Label(phase)
+			} else {
+				if frac > 1 {
+					frac = 1
+				}
+				ui.Progress(frac).FillWidth().Height(8).Label(phase)
+			}
 		})
 }

@@ -88,16 +88,20 @@ type Model struct {
 	featureChecks     map[string]bool
 	featureCheckBuf   []bool
 	patching          bool
+	patchingPhase     string
 	confirmRestoreApp bool
 	logs              []patchLogEntry
 
 	// Page 2: Multi-instance
-	procs           []multiinstance.WeChatProcStatus
-	procScanning    bool
-	procUnlocking   bool
-	wxExePath       string
-	wxExeCandidates []string
-	multiStatus     string
+	procs                 []multiinstance.WeChatProcStatus
+	procScanning          bool
+	procUnlocking         bool
+	multiUnlockDone       int
+	multiUnlockTotal      int
+	multiUnlockCurrentPID uint32
+	wxExePath             string
+	wxExeCandidates       []string
+	multiStatus           string
 
 	// Page 3: Storage cleanup & dedup
 	accounts               []storage.AccountDir
@@ -146,6 +150,8 @@ type Model struct {
 	previewModalNote       string
 	previewModalSeq        uint64
 	cleaning               bool
+	cleanCancel            context.CancelFunc
+	cleanProgress          storage.CleanProgress
 	confirmHardDelete      bool
 	confirmCleanCache      bool
 	confirmSafetyGuide     bool
@@ -178,6 +184,7 @@ type Model struct {
 	backupScope          storage.BackupScope
 	backupManifest       *storage.BackupManifest
 	backupDiff           *storage.BackupDiff
+	backupDiffing        bool
 	backupDiffStatus     string
 	backupVerify         *storage.VerifyResult
 	backupVerifying      bool
@@ -601,6 +608,7 @@ func (m *Model) Page() {
 		m.renderSidebar(theme)
 		ui.Row().Width(1).FillHeight().Background(theme.Border).Shrink(0)
 		ui.Column().Grow(1).FillHeight().Children(func() {
+			m.renderPinnedProgress(theme, pad)
 			ui.Scroll().Grow(1).FillWidth().Scrollbars().Children(func() {
 				ui.Column().FillWidth().Pad(pad).Gap(16).Children(func() {
 					if !m.isAdmin && (m.active == PagePatcher || m.active == PageMulti) {
@@ -637,6 +645,51 @@ func (m *Model) Page() {
 
 	// Toasts painted last over everything.
 	ui.Toasts(&m.toaster)
+}
+
+func (m *Model) renderPinnedProgress(theme gfx.Theme, pad float32) {
+	if !m.cleaning && !m.deletingAccount {
+		return
+	}
+	ui.Column().FillWidth().PadX(pad).PadY(10).Background(theme.Card).Children(func() {
+		if m.cleaning {
+			phase := m.cleanProgress.Phase
+			if phase == "" {
+				phase = "正在处理文件..."
+			}
+			frac := float32(-1)
+			detail := "正在准备处理..."
+			if m.cleanProgress.Total > 0 {
+				frac = float32(m.cleanProgress.Done) / float32(m.cleanProgress.Total)
+				if frac > 1 {
+					frac = 1
+				}
+				detail = fmt.Sprintf("%d / %d (%.0f%%) · 已处理 %s",
+					m.cleanProgress.Done, m.cleanProgress.Total, frac*100, storage.FormatBytes(m.cleanProgress.Freed))
+				if m.cleanProgress.CurrentFile != "" {
+					detail += " · " + m.cleanProgress.CurrentFile
+				}
+			}
+			var cancelFn func()
+			if m.cleanCancel != nil {
+				cancelFn = func() {
+					if m.cleanCancel != nil {
+						m.cleanCancel()
+					}
+				}
+			}
+			ProgressRow(theme, phase, detail, frac, cancelFn)
+			return
+		}
+		ProgressRow(
+			theme,
+			"正在将账号目录移入回收站...",
+			fmt.Sprintf("%s（文件较多时可能需要数十秒，请耐心等待）", m.deleteAccountTarget.DisplayName),
+			-1,
+			nil,
+		)
+	})
+	ui.Row().FillWidth().Height(1).Background(theme.Border).Shrink(0)
 }
 
 func (m *Model) renderSidebar(theme gfx.Theme) {
@@ -844,15 +897,15 @@ func (m *Model) renderModals(theme gfx.Theme) {
 		_, _, allCheckedGroups, highCnt, encCnt, _ := m.selectedDupStats()
 		ui.Column().FillWidth().Gap(6).Children(func() {
 			if allCheckedGroups > 0 {
-				ui.Text(fmt.Sprintf("• 有 %d 组勾选了全部副本，删除后将不保留任何副本", allCheckedGroups)).Color(theme.Danger).FontSize(theme.Metrics.FontSizeS)
+				ui.Paragraph(fmt.Sprintf("• 有 %d 组勾选了全部副本，删除后将不保留任何副本", allCheckedGroups), 3).FillWidth().Color(theme.Danger).FontSize(theme.Metrics.FontSizeS)
 			}
 			if highCnt > 0 {
-				ui.Text(fmt.Sprintf("• 含 %d 个高风险文件（如 business\\migrate 迁移中转目录或内部资源）", highCnt)).Color(theme.Danger).FontSize(theme.Metrics.FontSizeS)
+				ui.Paragraph(fmt.Sprintf("• 含 %d 个高风险文件（如 business\\migrate 迁移中转目录或内部资源）", highCnt), 3).FillWidth().Color(theme.Danger).FontSize(theme.Metrics.FontSizeS)
 			}
 			if encCnt > 0 {
-				ui.Text(fmt.Sprintf("• 含 %d 个微信加密图片/缩略图（.dat / _t.dat），删除副本可能导致对应会话裂图", encCnt)).Color(theme.WarningColor()).FontSize(theme.Metrics.FontSizeS)
+				ui.Paragraph(fmt.Sprintf("• 含 %d 个微信加密图片/缩略图（.dat / _t.dat），删除副本可能导致对应会话裂图", encCnt), 3).FillWidth().Color(theme.WarningColor()).FontSize(theme.Metrics.FontSizeS)
 			}
-			ui.Text("强烈建议改用「硬链接去重」（每组至少保留 1 份不勾选）：只占用 1 份物理磁盘空间，同时保留所有路径让微信正常读取。").Muted().FontSize(theme.Metrics.FontSizeS)
+			ui.Paragraph("强烈建议改用「硬链接去重」（每组至少保留 1 份不勾选）：只占用 1 份物理磁盘空间，同时保留所有路径让微信正常读取。", 3).FillWidth().Muted().FontSize(theme.Metrics.FontSizeS)
 		})
 	}, func() {
 		if ui.Button("取消").Outline().Clicked() {
@@ -897,9 +950,9 @@ func (m *Model) renderModals(theme gfx.Theme) {
 	}, func() {
 		fileCnt, groupCnt, allCheckedGroups, _, _, bytesSum := m.selectedDupStats()
 		ui.Column().FillWidth().Gap(6).Children(func() {
-			ui.Text(fmt.Sprintf("即将彻底删除 %d 组中的 %d 个已勾选文件，释放 %s。", groupCnt, fileCnt, storage.FormatBytes(bytesSum))).Weight(gfx.WeightMedium)
+			ui.Paragraph(fmt.Sprintf("即将彻底删除 %d 组中的 %d 个已勾选文件，释放 %s。", groupCnt, fileCnt, storage.FormatBytes(bytesSum)), 3).FillWidth().Weight(gfx.WeightMedium)
 			if allCheckedGroups > 0 {
-				ui.Text(fmt.Sprintf("警告：有 %d 组勾选了全部副本，删除后将不保留任何副本！", allCheckedGroups)).Color(theme.Danger).FontSize(theme.Metrics.FontSizeS)
+				ui.Paragraph(fmt.Sprintf("警告：有 %d 组勾选了全部副本，删除后将不保留任何副本！", allCheckedGroups), 3).FillWidth().Color(theme.Danger).FontSize(theme.Metrics.FontSizeS)
 			}
 		})
 	}, func() {
@@ -943,28 +996,39 @@ func (m *Model) renderModals(theme gfx.Theme) {
 		ui.Row().FillWidth().Gap(8).Items(ui.Center).Children(func() {
 			ui.TextField(&m.githubRepo, "GitHub 仓库", "格式：owner/MsgArk").Grow(1)
 			chk := ui.Button("检查").Outline().Shrink(0)
-			if m.updateChecking || m.updateDownloading {
+			if m.updateChecking {
+				chk = ui.Button("检查中...").Outline().Shrink(0).Disabled(true)
+			} else if m.updateDownloading {
 				chk = chk.Disabled(true)
 			}
 			if chk.Clicked() && !m.updateChecking && !m.updateDownloading {
 				m.startCheckUpdate()
 			}
 		})
-		if m.updateStatus != "" {
-			ui.Paragraph(m.updateStatus, 3).FontSize(theme.Metrics.FontSizeS).Muted()
+		if m.updateChecking {
+			ProgressRow(theme, "正在检查新版本...", "正在连接 GitHub Releases...", -1, nil)
+		}
+		if m.updateStatus != "" && !m.updateChecking {
+			ui.Paragraph(m.updateStatus, 3).FillWidth().FontSize(theme.Metrics.FontSizeS).Muted()
 		}
 		if m.updateRelease != nil && m.updateRelease.Body != "" {
 			ui.Column().FillWidth().Pad(12).Gap(4).Radius(theme.Metrics.RadiusControl).Background(theme.Muted.WithAlpha(0.5)).Children(func() {
 				ui.Text("更新说明 (" + m.updateRelease.TagName + ")").Weight(gfx.WeightMedium).FontSize(theme.Metrics.FontSizeS)
-				ui.Paragraph(m.updateRelease.Body, 5).FontSize(theme.Metrics.FontSizeS).Muted()
+				ui.Paragraph(m.updateRelease.Body, 5).FillWidth().FontSize(theme.Metrics.FontSizeS).Muted()
 			})
 		}
 		if m.updateDownloading {
-			var frac float32
+			frac := float32(-1)
+			detail := fmt.Sprintf("已下载 %s...", storage.FormatBytes(m.updateDoneBytes))
 			if m.updateTotalBytes > 0 {
 				frac = float32(m.updateDoneBytes) / float32(m.updateTotalBytes)
+				if frac > 1 {
+					frac = 1
+				}
+				detail = fmt.Sprintf("已下载 %s / %s (%.0f%%)",
+					storage.FormatBytes(m.updateDoneBytes), storage.FormatBytes(m.updateTotalBytes), frac*100)
 			}
-			ui.Progress(frac).FillWidth().Height(8).Label("下载进度")
+			ProgressRow(theme, "正在下载更新...", detail, frac, nil)
 		}
 	}, func() {
 		if m.updateRelease != nil && m.updateRelease.HTMLURL != "" {
@@ -1038,7 +1102,7 @@ func (m *Model) renderModals(theme gfx.Theme) {
 						}
 						ui.Image(m.previewModalBmp).Size(dispW, dispH).Radius(6)
 						if m.previewModalNote != "" {
-							ui.Text(m.previewModalNote).Muted().FontSize(theme.Metrics.FontSizeS)
+							ui.Paragraph(m.previewModalNote, 2).FillWidth().TextCenter().Muted().FontSize(theme.Metrics.FontSizeS)
 						}
 					case m.previewModalText != "":
 						ui.Scroll().FillWidth().Height(240).Scrollbars().Children(func() {
@@ -1047,11 +1111,11 @@ func (m *Model) renderModals(theme gfx.Theme) {
 							})
 						})
 						if m.previewModalNote != "" {
-							ui.Text(m.previewModalNote).Muted().FontSize(theme.Metrics.FontSizeS)
+							ui.Paragraph(m.previewModalNote, 2).FillWidth().TextCenter().Muted().FontSize(theme.Metrics.FontSizeS)
 						}
 					default:
-						ui.Column().FillWidth().PadY(28).Items(ui.Center).Children(func() {
-							ui.Paragraph(m.previewModalNote, 3).Muted().FontSize(theme.Metrics.FontSizeS)
+						ui.Column().FillWidth().PadY(28).PadX(12).Children(func() {
+							ui.Paragraph(m.previewModalNote, 4).FillWidth().TextCenter().Muted().FontSize(theme.Metrics.FontSizeS)
 						})
 					}
 				})
